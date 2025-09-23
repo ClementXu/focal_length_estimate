@@ -6,8 +6,7 @@ import cv2
 from PIL import Image
 import torch.nn.functional as F
 import torchvision.transforms as transforms
-import csv
-import glob
+
 
 # ------------------ DataTransformation 类（鱼眼映射/投影） ------------------
 
@@ -148,7 +147,7 @@ class DataTransformation:
         phi = np.arctan2(dy, dx)
         theta_max = fov / 2
 
-        # 反解theta: r = f * (theta + k1*theta^3 + k2*theta^5 + k3*theta^7 + k4*theta^9)
+        # 反解theta: r = f * (k1*theta + k2*theta^3 + k3*theta^5 + k4*theta^7)
         # 初值
         theta = r / (fish_f * k1 + 1e-8)
         theta = np.clip(theta, 0, theta_max)
@@ -171,7 +170,7 @@ class DataTransformation:
         return src_x, src_y, mask
 
     def generate_fisheye_map(self, pinhole_fx, pinhole_fy, pinhole_cx, pinhole_cy,
-                         fisheye_width, fisheye_height, fov=np.pi, model='equidistant', kb_params=None):
+                             fisheye_width, fisheye_height, fov=np.pi, model='equidistant', kb_params=None):
         """
         生成鱼眼图像到针孔图像的映射表，支持多种模型
         model: 'equidistant' | 'equisolid' | 'orthographic' | 'stereographic' | 'kb'
@@ -221,24 +220,22 @@ class DataTransformation:
             pinhole_fx, pinhole_fy, pinhole_cx, pinhole_cy,
             fov=fov, **map_args
         )
-        return src_x, src_y, mask, fish_f
+        return src_x, src_y, mask
 
     def fisheye_remap(self, image, pinhole_fx, pinhole_fy, pinhole_cx, pinhole_cy,
-                      fov=np.pi, fisheye_size=None, model='equidistant', kb_params=None, square_output=False):
+                      fov=np.pi, fisheye_size=None, model='equidistant', kb_params=None):
         """
         支持多种模型的鱼眼重映射
-        square_output: 是否自动padding为1:1输出
+        model: 'equidistant' | 'equisolid' | 'orthographic' | 'stereographic' | 'kb'
+        kb_params: dict, 仅在model='kb'时有效
         """
         h, w = image.shape[:2]
-        if square_output:
-            side = max(w, h)
-            fisheye_w = fisheye_h = side
-        else:
-            fisheye_w, fisheye_h = fisheye_size if fisheye_size else (w, h)
-        map_x, map_y, mask, fish_f = self.generate_fisheye_map(
+        fisheye_w, fisheye_h = fisheye_size if fisheye_size else (w, h)
+        map_x, map_y, mask = self.generate_fisheye_map(
             pinhole_fx, pinhole_fy, pinhole_cx, pinhole_cy,
             fisheye_w, fisheye_h, fov=fov, model=model, kb_params=kb_params
         )
+        import cv2
         fisheye_img = cv2.remap(
             image, map_x, map_y,
             interpolation=cv2.INTER_LINEAR,
@@ -246,86 +243,7 @@ class DataTransformation:
             borderValue=(0, 0, 0)
         )
         fisheye_img[~mask] = [0, 0, 0]
-        return fisheye_img, fish_f
-
-    def undistort_fisheye_to_pinhole(self,fisheye_img, 
-                                     fish_f, fish_cx, fish_cy, 
-                                     pinhole_fx, pinhole_fy, pinhole_cx, pinhole_cy,
-                                     fov=np.pi, 
-                                     model='kb', 
-                                     kb_params=None, 
-                                     output_size=None):
-        h_fish, w_fish = fisheye_img.shape[:2]
-        if output_size is None:
-            w_out, h_out = w_fish, h_fish
-        else:
-            w_out, h_out = output_size
-
-        jj, ii = np.meshgrid(np.arange(w_out), np.arange(h_out))
-        x_norm = (jj - pinhole_cx) / pinhole_fx
-        y_norm = (ii - pinhole_cy) / pinhole_fy
-        theta = np.arctan(np.sqrt(x_norm**2 + y_norm**2))
-        phi = np.arctan2(y_norm, x_norm)
-        theta_max = fov / 2
-
-        if model == 'equidistant':
-            r = fish_f * theta
-        elif model == 'equisolid':
-            r = 2 * fish_f * np.sin(theta / 2)
-        elif model == 'orthographic':
-            r = fish_f * np.sin(theta)
-        elif model == 'stereographic':
-            r = 2 * fish_f * np.tan(theta / 2)
-        elif model == 'kb':
-            if kb_params is None:
-                kb_params = dict(k1=1.0, k2=0.0, k3=0.0, k4=0.0)
-            k1 = kb_params.get('k1', 1.0)
-            k2 = kb_params.get('k2', 0.0)
-            k3 = kb_params.get('k3', 0.0)
-            k4 = kb_params.get('k4', 0.0)
-            r = fish_f * (k1*theta + k2*theta**3 + k3*theta**5 + k4*theta**7)
-        else:
-            raise ValueError(f"Unknown model: {model}")
-
-        mask = theta <= theta_max
-        x_fish = fish_cx + r * np.cos(phi)
-        y_fish = fish_cy + r * np.sin(phi)
-        x_fish[~mask] = 0
-        y_fish[~mask] = 0
-
-        undistorted_img = cv2.remap(
-            fisheye_img, 
-            x_fish.astype(np.float32), 
-            y_fish.astype(np.float32), 
-            interpolation=cv2.INTER_CUBIC, 
-            borderMode=cv2.BORDER_CONSTANT, 
-            borderValue=(0, 0, 0)
-        )
-        undistorted_img[~mask] = [0, 0, 0]
-        return undistorted_img
-
-    def undistort_fisheye_opencv(self,fisheye_img, fish_f, fish_cx, fish_cy, kb_params, output_size=None):
-        """
-        用OpenCV的fisheye模型将鱼眼图像反畸变为针孔图像
-        kb_params: dict, 包含k1~k4
-        """
-        h, w = fisheye_img.shape[:2]
-        if output_size is None:
-            output_size = (w, h)
-        K = np.array([[fish_f, 0, fish_cx],
-                      [0, fish_f, fish_cy],
-                      [0,      0,      1]], dtype=np.float64)
-        D = np.array([
-            kb_params.get('k1', 0.0),
-            kb_params.get('k2', 0.0),
-            kb_params.get('k3', 0.0),
-            kb_params.get('k4', 0.0)
-        ], dtype=np.float64)
-        new_K = K.copy()
-        map1, map2 = cv2.fisheye.initUndistortRectifyMap(
-            K, D, np.eye(3), new_K, output_size, cv2.CV_16SC2)
-        undistorted = cv2.remap(fisheye_img, map1, map2, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-        return undistorted
+        return fisheye_img
 
 # ------------------ 其他类保持不变（FocalEstimatorInference 等） ------------------
 
@@ -340,7 +258,9 @@ class FocalEstimatorInference:
         self.output_dim = self._detect_output_dim()
 
     def _load_model(self, model_path):
-        from model.focal_estimator import FocalEstimator
+        import sys
+        sys.path.append(os.path.dirname('.'))
+        from focal_length_estimate.model.focal_estimator import FocalEstimator
         model = FocalEstimator()
         checkpoint = torch.load(model_path, map_location=self.device)
         if 'model_state_dict' in checkpoint:
@@ -368,7 +288,15 @@ class FocalEstimatorInference:
         return output.shape[1]
 
     def preprocess_image(self, image_path):
-        img = Image.open(image_path).convert('RGB')
+        # if image_path.endswith('.jpg') or image_path.endswith('.png'):
+        try:
+            img = Image.open(image_path).convert('RGB')
+        except:
+            # 读取二进制文件为numpy数组，然后转为PIL Image
+            import pickle
+            with open(image_path, 'rb') as f:
+                arr = pickle.load(f)
+            img = Image.fromarray(arr)
         original_width, original_height = img.size
         target_height, target_width = self.target_size
         width_ratio = target_width / original_width
@@ -430,22 +358,8 @@ class FocalEstimatorInference:
         }
 
 # ------------------ 主流程保持不变 ------------------
-# def safe_kb_params(fov):
-#     theta_max = fov / 2
-#     for _ in range(100):  # 最多尝试100次
-#         k1 = np.random.uniform(0.9, 1.2)
-#         k2 = np.random.uniform(-0.2, -0.08)
-#         k3 = np.random.uniform(0.01, 0.08)
-#         k4 = np.random.uniform(-0.04, 0.002)
-#         k5 = np.random.uniform(0.0, 1e-4)
-#         def kb_deriv(theta):
-#             return 3*k1*theta**2 + 5*k2*theta**4 + 7*k3*theta**6 + 9*k4*theta**8
-#         thetas = np.linspace(0, theta_max, 20)
-#         if np.all(kb_deriv(thetas) > 0):
-#             return dict(k1=k1, k2=k2, k3=k3, k4=k4)
-#     # fallback
-#     return dict(k1=1.0, k2=0.0, k3=0.0, k4=0.0)
-def main(model_path, image_path, output_fisheye_path=None, fov_degree=180, square_output=False, csv_path="intrinsics.csv"):
+
+def main(model_path, image_path, output_fisheye_path=None, fov_degree=180):
     # 1. 预测针孔相机内参
     estimator = FocalEstimatorInference(model_path)
     result = estimator.predict(image_path)
@@ -457,23 +371,20 @@ def main(model_path, image_path, output_fisheye_path=None, fov_degree=180, squar
     img = cv2.imread(image_path)
     fov = math.radians(fov_degree)  # 视场角（度→弧度）
     dataTrans = DataTransformation()
-    k1 = np.random.uniform(0.9, 1.2)
-    k2 = np.random.uniform(-0.2, -0.08)
-    k3 = np.random.uniform(0.01, 0.08)
-    k4 = np.random.uniform(-0.04, 0.002)
-    kb_params = dict(k1=k1, k2=k2, k3=k3, k4=k4)
-    print(kb_params)
-    fisheye_img, fish_f = dataTrans.fisheye_remap(
-        img, fx, fy, cx, cy, fov=fov, model='kb', kb_params=kb_params, square_output=square_output
+    # fisheye_img = dataTrans.fisheye_remap(img, fx, fy, cx, cy, fov=fov, model='orthographic')
+    # k1 = -0.20278933896605422
+    # k2 = 0.08288339931995303
+    # k3 = -0.06689834182401695
+    # k4 = 0.023465066104937603
+    k1 = np.random.uniform(-0.2, -0.08)
+    k2 = np.random.uniform(0.01, 0.08)
+    k3 = np.random.uniform(-0.04, 0.002)
+    k4 = np.random.uniform(0.0, 1e-4)
+    kb_params = dict(k1=k1, k2=k2, k3=k3, k4=k4)  # 你可以根据标定结果设置
+    fisheye_img = dataTrans.fisheye_remap(
+        img, fx, fy, cx, cy, fov=fov, model='kb', kb_params=kb_params
     )
-    # 保存内参和图像名到CSV
-    csv_exists = os.path.isfile(csv_path)
-    with open(csv_path, "a", newline="") as csvfile:
-        writer = csv.writer(csvfile)
-        if not csv_exists:
-            writer.writerow(["image", "fx", "fy", "cx", "cy", "fish_f"])
-        writer.writerow([os.path.basename(image_path), fx, fy, cx, cy, fish_f])
-
+    
     if output_fisheye_path:
         cv2.imwrite(output_fisheye_path, fisheye_img)
         print(f"Fisheye image saved to {output_fisheye_path}")
@@ -482,103 +393,12 @@ def main(model_path, image_path, output_fisheye_path=None, fov_degree=180, squar
         cv2.waitKey(0)
         cv2.destroyAllWindows()
 
-def batch_convert_folder(model_path, input_folder, output_folder, fov_degree=180, square_output=False, csv_path="intrinsics.csv"):
-    os.makedirs(output_folder, exist_ok=True)
-    image_paths = sorted(glob.glob(os.path.join(input_folder, "*.*")))
-    image_paths = [p for p in image_paths if p.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff'))]
-    estimator = FocalEstimatorInference(model_path)
-    dataTrans = DataTransformation()
-    fov = math.radians(fov_degree)
-    csv_exists = os.path.isfile(csv_path)
-    with open(csv_path, "a", newline="") as csvfile:
-        writer = csv.writer(csvfile)
-        if not csv_exists:
-            writer.writerow(["image", "fx", "fy", "cx", "cy", "fish_f", "k1", "k2", "k3", "k4", "k5"])
-        for img_path in image_paths:
-            result = estimator.predict(img_path)
-            pinhole_params = result["predicted_values_original"]
-            fx, fy, cx, cy = pinhole_params["fx"], pinhole_params["fy"], pinhole_params["cx"], pinhole_params["cy"]
-            img = cv2.imread(img_path)
-            kb_params = safe_kb_params(fov)
-            k1 = kb_params.get('k1', 1.0)
-            k2 = kb_params.get('k2', 0.0)
-            k3 = kb_params.get('k3', 0.0)
-            k4 = kb_params.get('k4', 0.0)
-            k5 = kb_params.get('k5', 0.0)
-            fisheye_img, fish_f = dataTrans.fisheye_remap(
-                img, fx, fy, cx, cy, fov=fov, model='kb', kb_params=kb_params, square_output=square_output
-            )
-            writer.writerow([os.path.basename(img_path), fx, fy, cx, cy, fish_f, k1, k2, k3, k4, k5])
-            out_path = os.path.join(output_folder, os.path.basename(img_path))
-            cv2.imwrite(out_path, fisheye_img)
-            print(f"Saved: {out_path}")
-
-def safe_kb_params(fov):
-    theta_max = fov / 2
-    for _ in range(100):
-        k1 = np.random.uniform(0.9, 1.2)
-        k2 = np.random.uniform(-0.2, -0.08)
-        k3 = np.random.uniform(0.01, 0.08)
-        k4 = np.random.uniform(-0.04, 0.002)
-        k5 = np.random.uniform(0.0, 1e-4)
-        def kb_deriv(theta):
-            return k1 + 3*k2*theta**2 + 5*k3*theta**4 + 7*k4*theta**6
-        thetas = np.linspace(0, theta_max, 20)
-        if np.all(kb_deriv(thetas) > 0):
-            return dict(k1=k1, k2=k2, k3=k3, k4=k4, k5=k5)
-    return dict(k1=1.0, k2=0.0, k3=0.0, k4=0.0)
-def generate_grid_image(width=512, height=512, grid_size=32, color=(0, 255, 0), bg_color=(0, 0, 0)):
-    """生成网格图像"""
-    img = np.full((height, width, 3), bg_color, dtype=np.uint8)
-    for x in range(0, width, grid_size):
-        cv2.line(img, (x, 0), (x, height-1), color, 1)
-    for y in range(0, height, grid_size):
-        cv2.line(img, (0, y), (width-1, y), color, 1)
-    return img
-
 if __name__ == "__main__":
-    # # 1. 生成针孔网格图像
-    # grid_img = generate_grid_image(width=512, height=512, grid_size=32)
-    # cv2.imwrite("grid.png", grid_img)
-    # print("Grid image saved as grid.png")
-    # fx = fy = 256
-    # cx = cy = 256
-    # fov = math.radians(180)
-    # dataTrans = DataTransformation()
-
-    # # 畸变极小（近似针孔，k1=1, 其余为0）
-    # kb_params_none = dict(k1=1.0, k2=0.0, k3=0.0, k4=0.0)
-    # fisheye_none = dataTrans.fisheye_remap(
-    #     grid_img, fx, fy, cx, cy, fov=fov, model='kb', kb_params=kb_params_none, square_output=True
-    # )
-    # cv2.imwrite("grid_fisheye_none.png", fisheye_none)
-    # print("Fisheye (no distortion) saved as grid_fisheye_none.png")
-
-    # # 畸变极大（k1=1, k2=0.1, k3=0.05, k4=0.01，实际可根据需要调整更大）
-    # kb_params_strong = dict(k1=1.0, k2=0.15, k3=0.08, k4=0.02)
-    # fisheye_strong = dataTrans.fisheye_remap(
-    #     grid_img, fx, fy, cx, cy, fov=fov, model='kb', kb_params=kb_params_strong, square_output=True
-    # )
-    # cv2.imwrite("grid_fisheye_strong.png", fisheye_strong)
-    # print("Fisheye (strong distortion) saved as grid_fisheye_strong.png")
-
-    # # 可视化对比
-    # cv2.imshow("Pinhole Grid", grid_img)
-    # cv2.imshow("Fisheye None", fisheye_none)
-    # cv2.imshow("Fisheye Strong", fisheye_strong)
-    # cv2.waitKey(0)
-    # cv2.destroyAllWindows()
     import argparse
     parser = argparse.ArgumentParser(description="Focal length prediction + fisheye transformation")
     parser.add_argument('--model', type=str, required=True, help='Path to trained model')
-    parser.add_argument('--image', type=str, help='Path to input image')
+    parser.add_argument('--image', type=str, required=True, help='Path to input image')
     parser.add_argument('--output', type=str, default='fisheye_result.jpg', help='Output fisheye image path')
     parser.add_argument('--fov', type=int, default=180, help='FOV of fisheye image (degree), e.g., 180, 210')
-    parser.add_argument('--square', action='store_true', help='Output 1:1 square image with padding')
-    parser.add_argument('--input_dir', type=str, help='Input folder for batch conversion')
-    parser.add_argument('--output_dir', type=str, help='Output folder for batch conversion')
     args = parser.parse_args()
-    if args.input_dir and args.output_dir:
-        batch_convert_folder(args.model, args.input_dir, args.output_dir, args.fov, args.square)
-    else:
-        main(args.model, args.image, args.output, args.fov, square_output=args.square)
+    main(args.model, args.image, args.output, args.fov)
